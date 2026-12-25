@@ -38,10 +38,10 @@ jobs:
           echo "Versión detectada: v${VERSION}"
 
       - name: Build .deb package
-        run: ./build-deb.sh
+        run: bash ./build-deb.sh
 
       - name: Build .rpm package (Fedora)
-        run: ./build-rpm.sh
+        run: bash ./build-rpm.sh
 
       - name: List generated artifacts
         run: ls -lh dist/
