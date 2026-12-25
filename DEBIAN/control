@@ -1,0 +1,8 @@
+Package: gemini-desktop
+Version: 5.6.8
+Section: net
+Priority: optional
+Architecture: all
+Depends: python3, python3-gi, gir1.2-gtk-4.0, gir1.2-webkit-6.0, bluez, xdg-desktop-portal-gtk
+Maintainer: Builder <builder@localhost>
+Description: Cliente nativo ligero para Google Gemini

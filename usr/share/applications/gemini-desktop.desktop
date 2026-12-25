@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Name=Gemini
+Comment=Cliente nativo ligero para Google Gemini
+Exec=/usr/bin/gemini-desktop
+Icon=gemini-desktop
+Terminal=false
+Type=Application
+Categories=Utility;Network;
+StartupWMClass=com.local.GeminiDesktop

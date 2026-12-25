@@ -1,0 +1,761 @@
+#!/usr/bin/env python3
+import os, sys, json, shutil, subprocess, ast, signal, base64, mimetypes
+
+os.environ.setdefault("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
+os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("WebKit", "6.0")
+from gi.repository import Gtk, Gdk, WebKit, Gio, GLib
+
+CONFIG_DIR = os.path.expanduser("~/.config/gemini-desktop")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+DATA_DIR = os.path.expanduser("~/.local/share/gemini-native/data")
+BACKUP_DIR = os.path.expanduser("~/.local/share/gemini-native/session_backup")
+CACHE_DIR = os.path.expanduser("~/.local/share/gemini-native/cache")
+GEMINI_URL = "https://gemini.google.com/app"
+
+def register_system_shortcuts():
+    # Configura Super+C y la tecla Copilot en GNOME y KDE
+    if shutil.which("gsettings"):
+        schema = "org.gnome.settings-daemon.plugins.media-keys"
+        base_path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+        shortcuts = [
+            ("gemini-super-c", "Abrir Gemini (Super+C)", "/usr/bin/gemini-desktop --focus", "<Super>c"),
+            ("gemini-copilot-key", "Abrir Gemini (Tecla Copilot)", "/usr/bin/gemini-desktop --focus", "XF86Assistant"),
+            ("gemini-copilot-f23", "Abrir Gemini (Copilot F23)", "/usr/bin/gemini-desktop --focus", "<Shift><Super>F23"),
+        ]
+        try:
+            res = subprocess.run(["gsettings", "get", schema, "custom-keybindings"], capture_output=True, text=True)
+            raw = res.stdout.strip()
+            if raw.startswith("@as "):
+                current = []
+            else:
+                try:
+                    current = list(ast.literal_eval(raw))
+                except Exception:
+                    current = []
+
+            for slug, name, cmd, binding in shortcuts:
+                path = f"{base_path}/{slug}/"
+                if path not in current:
+                    current.append(path)
+                subprocess.run(["gsettings", "set", f"{schema}.custom-keybinding:{path}", "name", name], stderr=subprocess.DEVNULL)
+                subprocess.run(["gsettings", "set", f"{schema}.custom-keybinding:{path}", "command", cmd], stderr=subprocess.DEVNULL)
+                subprocess.run(["gsettings", "set", f"{schema}.custom-keybinding:{path}", "binding", binding], stderr=subprocess.DEVNULL)
+
+            subprocess.run(["gsettings", "set", schema, "custom-keybindings", str(current)], stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+    kw = shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5")
+    if kw:
+        try:
+            subprocess.run([kw, "--file", "kglobalshortcutsrc", "--group", "services", "--group", "gemini-desktop.desktop", "--key", "_launch", "Meta+C\tAssistant,none,Abrir Gemini"], stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+SNI_XML = '<node><interface name="org.kde.StatusNotifierItem"><property name="Category" type="s" access="read"/><property name="Id" type="s" access="read"/><property name="Title" type="s" access="read"/><property name="Status" type="s" access="read"/><property name="IconName" type="s" access="read"/><property name="IconThemePath" type="s" access="read"/><property name="ItemIsMenu" type="b" access="read"/><property name="Menu" type="o" access="read"/><method name="Activate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method><method name="SecondaryActivate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method></interface></node>'
+DBUSMENU_XML = '<node><interface name="com.canonical.dbusmenu"><method name="GetLayout"><arg name="parentId" type="i" direction="in"/><arg name="recursionDepth" type="i" direction="in"/><arg name="propertyNames" type="as" direction="in"/><arg name="revision" type="u" direction="out"/><arg name="layout" type="(ia{sv}av)" direction="out"/></method><method name="GetGroupProperties"><arg name="ids" type="ai" direction="in"/><arg name="propertyNames" type="as" direction="in"/><arg name="properties" type="a(ia{sv})" direction="out"/></method><method name="Event"><arg name="id" type="i" direction="in"/><arg name="eventId" type="s" direction="in"/><arg name="data" type="v" direction="in"/><arg name="timestamp" type="u" direction="in"/></method><method name="AboutToShow"><arg name="id" type="i" direction="in"/><arg name="needUpdate" type="b" direction="out"/></method></interface></node>'
+
+DBG_LOG = os.path.expanduser("~/.cache/gemini-drop-debug.log")
+
+def dlog(*args):
+    line = " ".join(str(a) for a in args)
+    try:
+        with open(DBG_LOG, "a") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
+    print(line, file=sys.stderr)
+
+dlog("[app] gemini-desktop 5.6.8 cargado, pid", os.getpid())
+
+# JS que recibe los archivos arrastrados y los entrega a la pagina como si la pagina los hubiera soltado.
+DROP_JS = """function(files, x, y) {
+  const report = {};
+  try {
+    const dt = new DataTransfer();
+    for (const f of files) {
+      const bin = atob(f.data);
+      const u = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+      dt.items.add(new File([u], f.name, {type: f.type}));
+    }
+    report.dtFiles = dt.files.length;
+    const accepts = (input, file) => {
+      const acc = (input.getAttribute('accept') || '').trim();
+      if (!acc) return true;
+      return acc.split(',').map(s => s.trim().toLowerCase()).some(t =>
+        t === '*/*' || t === file.type.toLowerCase() ||
+        (t.endsWith('/*') && file.type.toLowerCase().startsWith(t.slice(0, -1))) ||
+        (t.startsWith('.') && file.name.toLowerCase().endsWith(t)));
+    };
+    const inputs = Array.from(document.querySelectorAll('input[type=file]'));
+    report.inputs = inputs.length;
+    const target = inputs.find(i => !i.disabled && Array.from(dt.files).every(f => accepts(i, f)));
+    if (target) {
+      target.files = dt.files;
+      target.dispatchEvent(new Event('input', {bubbles: true}));
+      target.dispatchEvent(new Event('change', {bubbles: true}));
+      report.viaInput = target.getAttribute('accept') || 'sin accept';
+    } else {
+      const el = document.elementFromPoint(x, y) || document.body;
+      report.el = el.tagName + ' ' + String(el.className || '').slice(0, 60);
+      const opts = {bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: dt};
+      const ev = new DragEvent('drop', opts);
+      el.dispatchEvent(new DragEvent('dragenter', opts));
+      el.dispatchEvent(new DragEvent('dragover', opts));
+      report.dropHandled = !el.dispatchEvent(ev);
+    }
+    if (!report.dropHandled && !report.viaInput) {
+      const target = document.activeElement || document.body;
+      const pe = new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true});
+      report.pasteFiles = pe.clipboardData ? pe.clipboardData.files.length : 'null';
+      target.dispatchEvent(pe);
+      report.paste = true;
+    }
+  } catch (e) {
+    report.err = String(e);
+  }
+  return JSON.stringify(report);
+}"""
+
+# JS que recibe una imagen del portapapeles y la entrega como evento de pegado (o al campo de archivo).
+PASTE_JS = """function(b64, name, mime) {
+  const report = {};
+  try {
+    const bin = atob(b64);
+    const u = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    const dt = new DataTransfer();
+    dt.items.add(new File([u], name, {type: mime}));
+    const el = document.activeElement || document.body;
+    report.el = el.tagName + ' ' + String(el.className || '').slice(0, 60);
+    const pe = new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true});
+    report.pasteItems = pe.clipboardData ? pe.clipboardData.items.length : 'null';
+    el.dispatchEvent(pe);
+    report.handled = pe.defaultPrevented;
+    if (!pe.defaultPrevented) {
+      const input = Array.from(document.querySelectorAll('input[type=file]')).find(i => {
+        const a = (i.getAttribute('accept') || '').toLowerCase();
+        return !i.disabled && (!a || a.includes('image') || a.includes('*/*') || a.includes('.png'));
+      });
+      if (input) {
+        input.files = dt.files;
+        input.dispatchEvent(new Event('input', {bubbles: true}));
+        input.dispatchEvent(new Event('change', {bubbles: true}));
+        report.viaInput = true;
+      }
+    }
+  } catch (e) {
+    report.err = String(e);
+  }
+  return JSON.stringify(report);
+}"""
+
+class TrayIcon:
+    def __init__(self, app):
+        self.app = app
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.bus_name = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
+        Gio.bus_own_name_on_connection(self.bus, self.bus_name, Gio.BusNameOwnerFlags.NONE, self._on_name, None)
+
+    def _on_name(self, conn, name):
+        sni = Gio.DBusNodeInfo.new_for_xml(SNI_XML).interfaces[0]
+        menu = Gio.DBusNodeInfo.new_for_xml(DBUSMENU_XML).interfaces[0]
+        conn.register_object("/StatusNotifierItem", sni, self._sni_call, self._sni_prop, None)
+        conn.register_object("/MenuBar", menu, self._menu_call, None, None)
+        try:
+            self.bus.call_sync("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem", GLib.Variant("(s)", (self.bus_name,)), None, Gio.DBusCallFlags.NONE, -1, None)
+        except GLib.Error:
+            pass
+
+    def _sni_prop(self, conn, sender, path, iface, prop):
+        m = {
+            "Category": GLib.Variant("s", "ApplicationStatus"),
+            "Id": GLib.Variant("s", "gemini-desktop"),
+            "Title": GLib.Variant("s", "Gemini"),
+            "Status": GLib.Variant("s", "Active" if self.app.keep_in_tray else "Passive"),
+            "IconName": GLib.Variant("s", "gemini-desktop"),
+            "IconThemePath": GLib.Variant("s", "/usr/share/icons/hicolor/512x512/apps"),
+            "ItemIsMenu": GLib.Variant("b", False),
+            "Menu": GLib.Variant("o", "/MenuBar"),
+        }
+        return m.get(prop)
+
+    def _sni_call(self, conn, sender, path, iface, method, params, inv):
+        if method in ("Activate", "SecondaryActivate"):
+            GLib.idle_add(self.app.smart_bring_to_front)
+        inv.return_value(None)
+
+    def _menu_call(self, conn, sender, path, iface, method, params, inv):
+        if method == "GetLayout":
+            items = [
+                GLib.Variant("(ia{sv}av)", (1, {"label": GLib.Variant("s", "Mostrar Gemini")}, [])),
+                GLib.Variant("(ia{sv}av)", (2, {"label": GLib.Variant("s", "Abrir otra ventana")}, [])),
+                GLib.Variant("(ia{sv}av)", (3, {"label": GLib.Variant("s", "Liberar memoria ahora")}, [])),
+                GLib.Variant("(ia{sv}av)", (4, {"label": GLib.Variant("s", "Salir completamente")}, [])),
+            ]
+            inv.return_value(GLib.Variant("(u(ia{sv}av))", (1, (0, {"children-display": GLib.Variant("s", "submenu")}, items))))
+        elif method == "Event":
+            iid, ev, _, _ = params.unpack()
+            if ev == "clicked":
+                if iid == 1:
+                    GLib.idle_add(self.app.smart_bring_to_front)
+                elif iid == 2:
+                    GLib.idle_add(self.app.create_gemini_window)
+                elif iid == 3:
+                    GLib.idle_add(self.app.free_memory)
+                elif iid == 4:
+                    GLib.idle_add(self.app.quit_completely)
+            inv.return_value(None)
+        elif method == "AboutToShow":
+            inv.return_value(GLib.Variant("(b)", (False,)))
+        else:
+            inv.return_value(None)
+
+    def update_status(self):
+        try:
+            st = "Active" if self.app.keep_in_tray else "Passive"
+            self.bus.emit_signal(None, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "NewStatus", GLib.Variant("(s)", (st,)))
+        except GLib.Error:
+            pass
+
+class GeminiApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(
+            application_id="com.local.GeminiDesktop",
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE
+        )
+        self.windows = []
+        self.session = None
+        self._active_chooser = None
+        self._picker_win = None
+        self._last_token = None
+        cfg = self._load_cfg()
+        self.keep_in_tray = cfg.get("keep_in_tray", True)
+        self.hibernation = cfg.get("hibernation", True)
+        self.autostart = cfg.get("autostart", False)
+        self._start_hidden = False
+        self.tray = None
+
+    def _load_cfg(self):
+        try:
+            with open(CONFIG_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            return {"keep_in_tray": True, "hibernation": True}
+
+    def _save_cfg(self):
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(CONFIG_FILE, "w") as f:
+            json.dump({"keep_in_tray": self.keep_in_tray, "hibernation": self.hibernation, "autostart": self.autostart}, f)
+
+    def _set_autostart_file(self, enable):
+        path = os.path.expanduser("~/.config/autostart/gemini-desktop.desktop")
+        try:
+            if enable:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as fh:
+                    fh.write("[Desktop Entry]\nType=Application\nName=Gemini\nExec=/usr/bin/gemini-desktop --hidden\n"
+                             "Icon=gemini-desktop\nTerminal=false\nX-GNOME-Autostart-enabled=true\n")
+            elif os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+    def _backup_session(self):
+        try:
+            if os.path.exists(DATA_DIR) and os.listdir(DATA_DIR):
+                shutil.copytree(DATA_DIR, BACKUP_DIR, dirs_exist_ok=True)
+        except Exception:
+            pass
+
+    def _init_session(self):
+        if self.session:
+            return
+        if (not os.path.exists(DATA_DIR) or not os.listdir(DATA_DIR)) and os.path.exists(BACKUP_DIR):
+            shutil.copytree(BACKUP_DIR, DATA_DIR, dirs_exist_ok=True)
+        os.makedirs(DATA_DIR, exist_ok=True)
+        os.makedirs(CACHE_DIR, exist_ok=True)
+
+        self.session = WebKit.NetworkSession.new(DATA_DIR, CACHE_DIR)
+        self.session.connect("download-started", self.on_dl)
+
+        cm = self.session.get_cookie_manager()
+        cm.set_persistent_storage(os.path.join(DATA_DIR, "cookies.sqlite"), WebKit.CookiePersistentStorage.SQLITE)
+        cm.set_accept_policy(WebKit.CookieAcceptPolicy.ALWAYS)
+
+        ctx = WebKit.WebContext.get_default()
+        ctx.set_cache_model(WebKit.CacheModel.DOCUMENT_VIEWER)
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.quit_completely)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.quit_completely)
+        register_system_shortcuts()
+        self.tray = TrayIcon(self)
+
+    def do_command_line(self, command_line):
+        # Captura el token XDG_ACTIVATION_TOKEN / DESKTOP_STARTUP_ID del proceso que invoco el atajo
+        env_token = command_line.getenv("XDG_ACTIVATION_TOKEN") or command_line.getenv("DESKTOP_STARTUP_ID")
+        if env_token:
+            self._last_token = env_token
+        if "--hidden" in command_line.get_arguments() and not self.windows:
+            self._start_hidden = True
+        self.activate()
+        return 0
+
+    def do_activate(self):
+        if not self.windows:
+            win = self.create_gemini_window()
+            if self._start_hidden:
+                self._start_hidden = False
+                win.set_visible(False)
+        else:
+            self.smart_bring_to_front()
+
+    def _is_window_hidden_or_minimized(self, win):
+        if not win.get_visible():
+            return True
+        if hasattr(win, "is_suspended") and win.is_suspended():
+            return True
+        surf = win.get_surface()
+        if surf and hasattr(surf, "get_state"):
+            st = surf.get_state()
+            if st & Gtk.ToplevelState.MINIMIZED:
+                return True
+        return not win.is_active()
+
+    def _restore_window(self, win):
+        wv = getattr(win, "_webview", None)
+        if wv and wv.get_uri() == "about:blank":
+            wv.load_uri(GEMINI_URL)
+
+        # En Wayland/X11: si la ventana estaba minimizada u oculta, desminimizar y presentar con timestamp/token
+        was_hidden = not win.get_visible()
+        win.set_visible(True)
+        if hasattr(win, "unminimize"):
+            win.unminimize()
+
+        if self._last_token:
+            try:
+                win.set_startup_id(self._last_token)
+            except Exception:
+                pass
+            self._last_token = None
+
+        win.present_with_time(Gdk.CURRENT_TIME)
+
+        # Fallback Wayland si el compositor ignora present() sobre una ventana ya mapeada pero minimizada
+        if not was_hidden and not win.is_active():
+            win.set_visible(False)
+            GLib.idle_add(lambda: (win.set_visible(True), win.present_with_time(Gdk.CURRENT_TIME), False)[2])
+
+    def smart_bring_to_front(self):
+        if not self.windows:
+            self.create_gemini_window()
+            return False
+
+        if len(self.windows) == 1:
+            self._restore_window(self.windows[0])
+            return False
+
+        all_hidden = all(self._is_window_hidden_or_minimized(w) for w in self.windows)
+        if all_hidden:
+            self._show_window_picker()
+        else:
+            for w in self.windows:
+                if not w.is_active():
+                    self._restore_window(w)
+                    return False
+            self._restore_window(self.windows[0])
+        return False
+
+    def _show_window_picker(self):
+        if self._picker_win and self._picker_win.get_visible():
+            self._picker_win.present_with_time(Gdk.CURRENT_TIME)
+            return
+
+        picker = Gtk.Window(application=self, title="Seleccionar ventana de Gemini")
+        picker.set_default_size(440, 260)
+        picker.set_resizable(False)
+        picker.set_modal(True)
+        self._picker_win = picker
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=18, margin_bottom=18, margin_start=20, margin_end=20)
+
+        lbl_head = Gtk.Label(label="Tienes varias ventanas de Gemini abiertas", halign=Gtk.Align.START)
+        lbl_head.add_css_class("title-4")
+        vbox.append(lbl_head)
+
+        lbl_sub = Gtk.Label(label="Selecciona cual deseas traer al frente:", halign=Gtk.Align.START)
+        lbl_sub.add_css_class("dim-label")
+        vbox.append(lbl_sub)
+
+        listbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for idx, win in enumerate(self.windows, start=1):
+            wv = getattr(win, "_webview", None)
+            page_title = (wv.get_title() if wv else None) or f"Ventana {idx}"
+            if page_title == "about:blank":
+                page_title = f"Ventana {idx} (En reposo - lista para reanudar)"
+
+            btn = Gtk.Button()
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, margin_top=6, margin_bottom=6, margin_start=8, margin_end=8)
+            ico = Gtk.Image.new_from_icon_name("gemini-desktop")
+            ico.set_pixel_size(24)
+            tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            t1 = Gtk.Label(label=f"Ventana #{idx}", halign=Gtk.Align.START)
+            t1.add_css_class("heading")
+            t2 = Gtk.Label(label=page_title, halign=Gtk.Align.START, ellipsize=3)
+            t2.add_css_class("dim-label")
+            tbox.append(t1)
+            tbox.append(t2)
+            row.append(ico)
+            row.append(tbox)
+            btn.set_child(row)
+
+            def on_pick(b, target=win):
+                picker.destroy()
+                self._picker_win = None
+                self._restore_window(target)
+
+            btn.connect("clicked", on_pick)
+            listbox.append(btn)
+
+        vbox.append(listbox)
+
+        all_btn = Gtk.Button(label="Mostrar todas las ventanas")
+        def on_pick_all(b):
+            picker.destroy()
+            self._picker_win = None
+            for w in self.windows:
+                self._restore_window(w)
+        all_btn.connect("clicked", on_pick_all)
+        vbox.append(all_btn)
+
+        picker.connect("close-request", lambda w: setattr(self, "_picker_win", None) or False)
+        picker.set_child(vbox)
+        if self._last_token:
+            try:
+                picker.set_startup_id(self._last_token)
+            except Exception:
+                pass
+            self._last_token = None
+        picker.present_with_time(Gdk.CURRENT_TIME)
+
+    def create_gemini_window(self):
+        self._init_session()
+        win_num = len(self.windows) + 1
+        win = Gtk.ApplicationWindow(application=self)
+        win.set_title("Gemini" if win_num == 1 else f"Gemini ({win_num})")
+        win.set_default_size(1180, 840)
+
+        header = Gtk.HeaderBar()
+        header.set_show_title_buttons(True)
+
+        settings_btn = Gtk.MenuButton(icon_name="emblem-system-symbolic", tooltip_text="Configuracion")
+        popover = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=14, margin_bottom=14, margin_start=16, margin_end=16)
+
+        lbl_title = Gtk.Label(label="Ventanas y Configuracion", halign=Gtk.Align.START)
+        lbl_title.add_css_class("heading")
+        box.append(lbl_title)
+
+        new_win_btn = Gtk.Button(label="Abrir otra ventana", icon_name="window-new-symbolic")
+        new_win_btn.connect("clicked", lambda b: (popover.popdown(), self.create_gemini_window()))
+        box.append(new_win_btn)
+
+        box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        lbox1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        l1 = Gtk.Label(label="Ejecutar en segundo plano", halign=Gtk.Align.START)
+        l2 = Gtk.Label(label="Icono en barra de estado al cerrar", halign=Gtk.Align.START)
+        l2.add_css_class("dim-label")
+        lbox1.append(l1)
+        lbox1.append(l2)
+        sw1 = Gtk.Switch(active=self.keep_in_tray, valign=Gtk.Align.CENTER)
+        sw1.connect("state-set", self.on_tray_switch)
+        row1.append(lbox1)
+        row1.append(sw1)
+        box.append(row1)
+
+        row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        lbox2 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        l3 = Gtk.Label(label="Ahorro extremo de RAM oculto", halign=Gtk.Align.START)
+        l4 = Gtk.Label(label="Libera memoria al minimizar (mantiene sesion)", halign=Gtk.Align.START)
+        l4.add_css_class("dim-label")
+        lbox2.append(l3)
+        lbox2.append(l4)
+        sw2 = Gtk.Switch(active=self.hibernation, valign=Gtk.Align.CENTER)
+        sw2.connect("state-set", self.on_hib_switch)
+        row2.append(lbox2)
+        row2.append(sw2)
+        box.append(row2)
+
+        row3 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        lbox3 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        l5 = Gtk.Label(label="Iniciar al iniciar sesion", halign=Gtk.Align.START)
+        l6 = Gtk.Label(label="Minimizado en la bandeja del sistema", halign=Gtk.Align.START)
+        l6.add_css_class("dim-label")
+        lbox3.append(l5)
+        lbox3.append(l6)
+        sw3 = Gtk.Switch(active=self.autostart, valign=Gtk.Align.CENTER)
+        sw3.connect("state-set", self.on_autostart_switch)
+        row3.append(lbox3)
+        row3.append(sw3)
+        box.append(row3)
+
+        shortcut_btn = Gtk.Button(label="Activar atajos: Super+C y Tecla Copilot", icon_name="input-keyboard-symbolic")
+        shortcut_btn.connect("clicked", lambda b: (register_system_shortcuts(), popover.popdown()))
+        box.append(shortcut_btn)
+
+        box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        bbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        rbtn = Gtk.Button(label="Recargar", icon_name="view-refresh-symbolic")
+        rbtn.connect("clicked", lambda b: (popover.popdown(), win._webview.reload()))
+        mbtn = Gtk.Button(label="Limpiar RAM", icon_name="edit-clear-symbolic")
+        mbtn.connect("clicked", lambda b: (popover.popdown(), self.free_memory()))
+        qbtn = Gtk.Button(label="Salir todo", icon_name="application-exit-symbolic")
+        qbtn.connect("clicked", lambda b: self.quit_completely())
+        bbox.append(rbtn)
+        bbox.append(mbtn)
+        bbox.append(qbtn)
+        box.append(bbox)
+
+        popover.set_child(box)
+        settings_btn.set_popover(popover)
+        header.pack_end(settings_btn)
+        win.set_titlebar(header)
+
+        webview = WebKit.WebView(network_session=self.session)
+        s = webview.get_settings()
+        s.set_enable_javascript(True)
+        s.set_javascript_can_access_clipboard(True)
+        s.set_javascript_can_open_windows_automatically(True)
+        s.set_enable_webrtc(True)
+        s.set_enable_media_stream(True)
+        s.set_enable_webgl(False)
+        s.set_enable_smooth_scrolling(False)
+        s.set_user_agent_with_application_details("GeminiDesktop", "1.0")
+
+        webview.connect("permission-request", lambda w, r: (r.allow(), True)[1])
+        webview.connect("run-file-chooser", lambda w, r: self.on_file_chooser(win, r))
+        webview.connect("decide-policy", self.on_policy)
+        webview.connect("create", lambda w, n: self.on_popup(win, w, n))
+        webview.connect("notify::title", lambda w, p: win.set_title(w.get_title() or "Gemini"))
+
+        # Controlador en la ventana (fase captura) para recibir el arrastre antes que WebKit.
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        def _formats(t):
+            try:
+                return t.get_current_drop().get_formats().to_string()
+            except Exception:
+                return "?"
+        drop.connect("enter", lambda t, x, y: (dlog("[drop] enter", x, y, "formatos:", _formats(t)), Gdk.DragAction.COPY)[1])
+        drop.connect("motion", lambda t, x, y: (dlog("[drop] motion", x, y), Gdk.DragAction.COPY)[1])
+        drop.connect("leave", lambda t: dlog("[drop] leave"))
+        drop.connect("drop", lambda t, value, x, y: (dlog("[drop] drop", x, y), self.on_file_drop(webview, value, x, y, win))[1])
+        win.add_controller(drop)
+
+        # Ctrl+V con imagen en el portapapeles: se entrega a la pagina (fase captura, antes que WebKit).
+        key = Gtk.EventControllerKey()
+        key.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        key.connect("key-pressed", lambda c, keyval, keycode, state: self.on_key_paste(win, webview, keyval, state))
+        win.add_controller(key)
+
+        win._webview = webview
+        win.connect("close-request", self.on_window_close)
+
+        webview.load_uri(GEMINI_URL)
+        win.set_child(webview)
+        self.windows.append(win)
+
+        win.set_visible(True)
+        win.present_with_time(Gdk.CURRENT_TIME)
+        return win
+
+    def on_window_close(self, win):
+        self._backup_session()
+        if len(self.windows) > 1:
+            self.windows.remove(win)
+            return False
+
+        if self.keep_in_tray:
+            win.set_visible(False)
+            if self.hibernation and getattr(win, "_webview", None):
+                win._webview.load_uri("about:blank")
+                self.free_memory()
+            return True
+
+        self.windows.remove(win)
+        return False
+
+    def free_memory(self):
+        if self.session:
+            dm = self.session.get_website_data_manager()
+            dm.clear(WebKit.WebsiteDataTypes.MEMORY_CACHE, 0, None, None, None)
+        for w in self.windows:
+            wv = getattr(w, "_webview", None)
+            if wv:
+                wv.evaluate_javascript("if(window.gc) window.gc();", -1, None, None, None, None)
+
+    def on_tray_switch(self, sw, state):
+        self.keep_in_tray = bool(state)
+        self._save_cfg()
+        if self.tray:
+            self.tray.update_status()
+        return False
+
+    def on_hib_switch(self, sw, state):
+        self.hibernation = bool(state)
+        self._save_cfg()
+        return False
+
+    def on_autostart_switch(self, sw, state):
+        self.autostart = bool(state)
+        self._save_cfg()
+        self._set_autostart_file(self.autostart)
+        return False
+
+    def quit_completely(self):
+        self.keep_in_tray = False
+        self._backup_session()
+        self.quit()
+        return False
+
+    def on_popup(self, parent_win, webview, nav_action):
+        uri = nav_action.get_request().get_uri()
+        if uri and ("accounts.google.com" in uri or "myaccount.google.com" in uri):
+            pwin = Gtk.Window(transient_for=parent_win, modal=True, title="Iniciar sesion con Google")
+            pwin.set_default_size(520, 680)
+            pview = WebKit.WebView.new_with_related_view(webview)
+            pview.connect("close", lambda v: (self._backup_session(), pwin.destroy()))
+            pwin.set_child(pview)
+            pwin.present()
+            return pview
+        return None
+
+    def on_key_paste(self, win, webview, keyval, state):
+        if not (state & Gdk.ModifierType.CONTROL_MASK) or keyval not in (Gdk.KEY_v, Gdk.KEY_V):
+            return False
+        clip = win.get_clipboard()
+        formats = clip.get_formats()
+        dlog("[paste] formatos:", formats.to_string())
+        if not (formats.contain_gtype(Gdk.Texture) or formats.contain_mime_type("image/png")):
+            return False
+
+        def _got(cb, res):
+            try:
+                tex = cb.read_texture_finish(res)
+            except GLib.Error as e:
+                dlog("[paste] error leyendo imagen:", e.message)
+                return
+            if tex is None:
+                dlog("[paste] sin textura")
+                return
+            data = base64.b64encode(tex.save_to_png_bytes().get_data()).decode("ascii")
+            js = "(" + PASTE_JS + ")(" + json.dumps(data) + ", " + json.dumps("pegado.png") + ", " + json.dumps("image/png") + ");"
+
+            def _done(wv, r):
+                try:
+                    v = wv.evaluate_javascript_finish(r)
+                    dlog("[paste] JS informe:", v.to_string() if v else "(vacio)")
+                except GLib.Error as e:
+                    dlog("[paste] JS error:", e.message)
+
+            webview.evaluate_javascript(js, -1, None, None, None, _done)
+
+        clip.read_texture_async(None, _got)
+        return True
+
+    def on_file_drop(self, webview, file_list, x, y, win=None):
+        # Convertir coordenadas de la ventana a las del WebView (descuenta la barra de titulo).
+        try:
+            from gi.repository import Graphene
+            ok, pt = win.compute_point(webview, Graphene.Point().init(x, y))
+            if ok:
+                x, y = pt.x, pt.y
+        except Exception as e:
+            dlog("[drop] compute_point:", e)
+        files = []
+        for gfile in file_list.get_files()[:20]:
+            path = gfile.get_path()
+            if not path:
+                continue
+            try:
+                if os.path.getsize(path) > 50 * 1024 * 1024:
+                    continue
+                with open(path, "rb") as fh:
+                    data = base64.b64encode(fh.read()).decode("ascii")
+            except OSError:
+                continue
+            mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+            files.append({"name": os.path.basename(path), "type": mime, "data": data})
+        dlog("[drop] paths:", paths_seen := [f.get_path() for f in file_list.get_files()], "enviados:", [f["name"] for f in files])
+        if not files:
+            return False
+        js = "(" + DROP_JS + ")(" + json.dumps(files) + ", " + str(int(x)) + ", " + str(int(y)) + ");"
+
+        def _done(wv, res):
+            try:
+                val = wv.evaluate_javascript_finish(res)
+                dlog("[drop] JS informe:", val.to_string() if val else "(vacio)")
+            except GLib.Error as e:
+                dlog("[drop] JS error:", e.message)
+
+        webview.evaluate_javascript(js, -1, None, None, None, _done)
+        return True
+
+    def on_file_chooser(self, parent_win, request):
+        chooser = Gtk.FileChooserNative.new("Seleccionar archivo para Gemini", parent_win, Gtk.FileChooserAction.OPEN, "Abrir", "Cancelar")
+        chooser.set_select_multiple(request.get_select_multiple())
+        chooser.set_modal(True)
+        self._active_chooser = chooser
+
+        def on_res(dlg, resp):
+            if resp == Gtk.ResponseType.ACCEPT:
+                files = dlg.get_files()
+                paths = [files.get_item(i).get_path() for i in range(files.get_n_items()) if files.get_item(i).get_path()]
+                request.select_files(paths) if paths else request.cancel()
+            else:
+                request.cancel()
+            self._active_chooser = None
+
+        chooser.connect("response", on_res)
+        chooser.show()
+        return True
+
+    def on_dl(self, s, dl):
+        dl.connect("decide-destination", self.on_dest)
+
+    def on_dest(self, dl, name):
+        ddir = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or os.path.expanduser("~/Descargas")
+        os.makedirs(ddir, exist_ok=True)
+        path = os.path.join(ddir, name)
+        base, ext = os.path.splitext(path)
+        c = 1
+        while os.path.exists(path):
+            path = f"{base}_{c}{ext}"
+            c += 1
+        dl.set_destination(path)
+        return True
+
+    def on_policy(self, w, dec, dtype):
+        if dtype == WebKit.PolicyDecisionType.NEW_WINDOW_ACTION:
+            uri = dec.get_navigation_action().get_request().get_uri()
+            if uri and not ("accounts.google.com" in uri or "myaccount.google.com" in uri):
+                Gio.AppInfo.launch_default_for_uri(uri, None)
+                dec.ignore()
+                return True
+        return False
+
+if __name__ == "__main__":
+    sys.exit(GeminiApp().run(sys.argv))
