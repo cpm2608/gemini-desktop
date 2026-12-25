@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, sys, json, shutil, subprocess, ast, signal, base64, mimetypes
+import os, sys, json, shutil, subprocess, ast, signal, base64, mimetypes, threading, urllib.request, tempfile, re
 
 os.environ.setdefault("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
 os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
@@ -17,6 +17,10 @@ DATA_DIR = os.path.expanduser("~/.local/share/gemini-native/data")
 BACKUP_DIR = os.path.expanduser("~/.local/share/gemini-native/session_backup")
 CACHE_DIR = os.path.expanduser("~/.local/share/gemini-native/cache")
 GEMINI_URL = "https://gemini.google.com/app"
+APP_VERSION = "5.7.0"
+GITHUB_REPO = "cpm2608/gemini-desktop"
+RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 
 def register_system_shortcuts():
     # Configura Super+C y la tecla Copilot en GNOME y KDE
@@ -72,7 +76,43 @@ def dlog(*args):
         pass
     print(line, file=sys.stderr)
 
-dlog("[app] gemini-desktop 5.6.8 cargado, pid", os.getpid())
+dlog("[app] gemini-desktop", APP_VERSION, "cargado, pid", os.getpid())
+
+def _parse_version(ver):
+    if not ver:
+        return (0,)
+    nums = [int(n) for n in re.findall(r"\d+", str(ver))]
+    return tuple(nums) if nums else (0,)
+
+def _detect_pkg_format():
+    os_ids = set()
+    try:
+        with open("/etc/os-release", "r") as fh:
+            for line in fh:
+                if line.startswith(("ID=", "ID_LIKE=")):
+                    val = line.split("=", 1)[1].strip().strip('"').lower()
+                    os_ids.update(val.split())
+    except OSError:
+        pass
+    if os_ids & {"fedora", "rhel", "centos", "rocky", "almalinux"} and shutil.which("dnf"):
+        return ("rpm", "dnf")
+    if os_ids & {"debian", "ubuntu", "linuxmint", "pop", "elementary", "kali"} and shutil.which("apt"):
+        return ("deb", "apt")
+    if shutil.which("dnf"):
+        return ("rpm", "dnf")
+    if shutil.which("apt"):
+        return ("deb", "apt")
+    return (None, None)
+
+def _make_icon_label_button(icon_name, label_text, tooltip=None):
+    btn = Gtk.Button()
+    if tooltip:
+        btn.set_tooltip_text(tooltip)
+    cbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.CENTER)
+    cbox.append(Gtk.Image.new_from_icon_name(icon_name))
+    cbox.append(Gtk.Label(label=label_text))
+    btn.set_child(cbox)
+    return btn
 
 # JS que recibe los archivos arrastrados y los entrega a la pagina como si la pagina los hubiera soltado.
 DROP_JS = """function(files, x, y) {
@@ -240,7 +280,9 @@ class GeminiApp(Gtk.Application):
         self.keep_in_tray = cfg.get("keep_in_tray", True)
         self.hibernation = cfg.get("hibernation", True)
         self.autostart = cfg.get("autostart", False)
+        self.auto_update = cfg.get("auto_update", True)
         self._start_hidden = False
+        self._update_check_running = False
         self.tray = None
 
     def _load_cfg(self):
@@ -248,12 +290,17 @@ class GeminiApp(Gtk.Application):
             with open(CONFIG_FILE, "r") as f:
                 return json.load(f)
         except Exception:
-            return {"keep_in_tray": True, "hibernation": True}
+            return {"keep_in_tray": True, "hibernation": True, "auto_update": True}
 
     def _save_cfg(self):
         os.makedirs(CONFIG_DIR, exist_ok=True)
         with open(CONFIG_FILE, "w") as f:
-            json.dump({"keep_in_tray": self.keep_in_tray, "hibernation": self.hibernation, "autostart": self.autostart}, f)
+            json.dump({
+                "keep_in_tray": self.keep_in_tray,
+                "hibernation": self.hibernation,
+                "autostart": self.autostart,
+                "auto_update": self.auto_update,
+            }, f)
 
     def _set_autostart_file(self, enable):
         path = os.path.expanduser("~/.config/autostart/gemini-desktop.desktop")
@@ -299,6 +346,8 @@ class GeminiApp(Gtk.Application):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.quit_completely)
         register_system_shortcuts()
         self.tray = TrayIcon(self)
+        if self.auto_update:
+            GLib.timeout_add_seconds(5, lambda: (self.check_for_updates(manual=False), False)[1])
 
     def do_command_line(self, command_line):
         # Captura el token XDG_ACTIVATION_TOKEN / DESKTOP_STARTUP_ID del proceso que invoco el atajo
@@ -511,9 +560,26 @@ class GeminiApp(Gtk.Application):
         row3.append(sw3)
         box.append(row3)
 
+        row4 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        lbox4 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        l7 = Gtk.Label(label="Actualizaciones automaticas", halign=Gtk.Align.START)
+        l8 = Gtk.Label(label="Comprueba versiones nuevas en GitHub", halign=Gtk.Align.START)
+        l8.add_css_class("dim-label")
+        lbox4.append(l7)
+        lbox4.append(l8)
+        sw4 = Gtk.Switch(active=self.auto_update, valign=Gtk.Align.CENTER)
+        sw4.connect("state-set", self.on_autoupdate_switch)
+        row4.append(lbox4)
+        row4.append(sw4)
+        box.append(row4)
+
         shortcut_btn = Gtk.Button(label="Activar atajos: Super+C y Tecla Copilot", icon_name="input-keyboard-symbolic")
         shortcut_btn.connect("clicked", lambda b: (register_system_shortcuts(), popover.popdown()))
         box.append(shortcut_btn)
+
+        update_btn = _make_icon_label_button("software-update-available-symbolic", "Buscar actualizaciones", "Comprobar si hay una nueva version en GitHub")
+        update_btn.connect("clicked", lambda b: (popover.popdown(), self.check_for_updates(manual=True)))
+        box.append(update_btn)
 
         box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
@@ -528,6 +594,11 @@ class GeminiApp(Gtk.Application):
         bbox.append(mbtn)
         bbox.append(qbtn)
         box.append(bbox)
+
+        ver_lbl = Gtk.Label(label=f"Gemini Desktop v{APP_VERSION}", halign=Gtk.Align.END)
+        ver_lbl.add_css_class("dim-label")
+        ver_lbl.add_css_class("caption")
+        box.append(ver_lbl)
 
         popover.set_child(box)
         settings_btn.set_popover(popover)
@@ -624,6 +695,183 @@ class GeminiApp(Gtk.Application):
         self._save_cfg()
         self._set_autostart_file(self.autostart)
         return False
+
+    def on_autoupdate_switch(self, sw, state):
+        self.auto_update = bool(state)
+        self._save_cfg()
+        if self.auto_update:
+            self.check_for_updates(manual=False)
+        return False
+
+    def check_for_updates(self, manual=False):
+        if self._update_check_running:
+            return
+        self._update_check_running = True
+
+        def _worker():
+            try:
+                req = urllib.request.Request(
+                    RELEASES_API_URL,
+                    headers={
+                        "Accept": "application/vnd.github+json",
+                        "User-Agent": f"gemini-desktop/{APP_VERSION}",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                tag = data.get("tag_name", "")
+                latest_ver = tag.lstrip("vV")
+                release_url = data.get("html_url") or RELEASES_PAGE_URL
+                assets = data.get("assets", [])
+
+                if _parse_version(latest_ver) > _parse_version(APP_VERSION):
+                    GLib.idle_add(self._show_update_dialog, latest_ver, release_url, assets)
+                elif manual:
+                    GLib.idle_add(
+                        self._show_info_dialog,
+                        "Sin actualizaciones",
+                        f"Ya tienes la ultima version instalada (v{APP_VERSION}).",
+                    )
+            except Exception as e:
+                dlog("[update] error comprobando actualizaciones:", e)
+                if manual:
+                    GLib.idle_add(
+                        self._show_info_dialog,
+                        "Error al buscar actualizaciones",
+                        f"No se pudo consultar GitHub.\n\nDetalle: {e}",
+                        RELEASES_PAGE_URL,
+                    )
+            finally:
+                self._update_check_running = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _show_info_dialog(self, title, message, open_url=None):
+        parent = self.windows[0] if self.windows else None
+        dlg = Gtk.Window(title=title, transient_for=parent, modal=True, resizable=False)
+        dlg.set_default_size(380, -1)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=18, margin_bottom=18, margin_start=20, margin_end=20)
+        lbl_t = Gtk.Label(label=title, halign=Gtk.Align.START)
+        lbl_t.add_css_class("title-4")
+        lbl_m = Gtk.Label(label=message, halign=Gtk.Align.START, wrap=True)
+        lbl_m.set_max_width_chars(44)
+        box.append(lbl_t)
+        box.append(lbl_m)
+        bbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+        if open_url:
+            obtn = Gtk.Button(label="Abrir GitHub")
+            obtn.connect("clicked", lambda b: (Gio.AppInfo.launch_default_for_uri(open_url, None), dlg.close()))
+            bbox.append(obtn)
+        cbtn = Gtk.Button(label="Cerrar")
+        cbtn.add_css_class("suggested-action")
+        cbtn.connect("clicked", lambda b: dlg.close())
+        bbox.append(cbtn)
+        box.append(bbox)
+        dlg.set_child(box)
+        dlg.present()
+        return False
+
+    def _show_update_dialog(self, latest_ver, release_url, assets):
+        pkg_ext, pkg_mgr = _detect_pkg_format()
+        asset_url = None
+        asset_name = None
+        if pkg_ext:
+            for a in assets:
+                name = a.get("name", "")
+                if name.endswith(f".{pkg_ext}"):
+                    asset_url = a.get("browser_download_url")
+                    asset_name = name
+                    break
+
+        parent = self.windows[0] if self.windows else None
+        dlg = Gtk.Window(title="Actualizacion disponible", transient_for=parent, modal=True, resizable=False)
+        dlg.set_default_size(420, -1)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=18, margin_bottom=18, margin_start=20, margin_end=20)
+
+        lbl_t = Gtk.Label(label=f"Nueva version disponible: v{latest_ver}", halign=Gtk.Align.START)
+        lbl_t.add_css_class("title-4")
+        detail = f"Version actual: v{APP_VERSION}\nNueva version: v{latest_ver}"
+        if asset_name:
+            detail += f"\n\nPaquete detectado: {asset_name}"
+        lbl_m = Gtk.Label(label=detail, halign=Gtk.Align.START, wrap=True)
+        status_lbl = Gtk.Label(label="", halign=Gtk.Align.START, wrap=True)
+        status_lbl.add_css_class("dim-label")
+        status_lbl.set_visible(False)
+
+        box.append(lbl_t)
+        box.append(lbl_m)
+        box.append(status_lbl)
+
+        bbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+        later_btn = Gtk.Button(label="Mas tarde")
+        later_btn.connect("clicked", lambda b: dlg.close())
+        gh_btn = Gtk.Button(label="Ver en GitHub")
+        gh_btn.connect("clicked", lambda b: (Gio.AppInfo.launch_default_for_uri(release_url, None), dlg.close()))
+        bbox.append(later_btn)
+        bbox.append(gh_btn)
+
+        if asset_url and pkg_mgr and shutil.which("pkexec"):
+            inst_btn = Gtk.Button(label="Descargar e instalar")
+            inst_btn.add_css_class("suggested-action")
+            def _on_install(b):
+                inst_btn.set_sensitive(False)
+                gh_btn.set_sensitive(False)
+                status_lbl.set_visible(True)
+                status_lbl.set_text(f"Descargando {asset_name}...")
+                self._download_and_install_update(asset_url, asset_name, pkg_mgr, status_lbl, dlg, inst_btn, gh_btn)
+            inst_btn.connect("clicked", _on_install)
+            bbox.append(inst_btn)
+
+        box.append(bbox)
+        dlg.set_child(box)
+        dlg.present()
+        return False
+
+    def _download_and_install_update(self, asset_url, asset_name, pkg_mgr, status_lbl, dlg, inst_btn, gh_btn):
+        def _worker():
+            tmp_path = None
+            try:
+                fd, tmp_path = tempfile.mkstemp(prefix="gemini-desktop-", suffix=f"-{asset_name}")
+                os.close(fd)
+                req = urllib.request.Request(asset_url, headers={"User-Agent": f"gemini-desktop/{APP_VERSION}"})
+                with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as out:
+                    shutil.copyfileobj(resp, out)
+
+                GLib.idle_add(status_lbl.set_text, "Instalando actualizacion (se solicitara contrasena)...")
+                if pkg_mgr == "dnf":
+                    cmd = ["pkexec", "dnf", "install", "-y", tmp_path]
+                else:
+                    cmd = ["pkexec", "apt", "install", "-y", tmp_path]
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                if res.returncode == 0:
+                    def _done_ok():
+                        dlg.close()
+                        self._show_info_dialog(
+                            "Actualizacion instalada",
+                            "La nueva version se instalo correctamente. Cierra y vuelve a abrir Gemini Desktop para aplicar los cambios.",
+                        )
+                    GLib.idle_add(_done_ok)
+                else:
+                    err = (res.stderr or res.stdout or "Cancelado por el usuario.").strip()
+                    def _done_err():
+                        status_lbl.set_text(f"No se pudo instalar: {err[:200]}")
+                        inst_btn.set_sensitive(True)
+                        gh_btn.set_sensitive(True)
+                    GLib.idle_add(_done_err)
+            except Exception as e:
+                def _fail():
+                    status_lbl.set_text(f"Error en la descarga: {e}")
+                    inst_btn.set_sensitive(True)
+                    gh_btn.set_sensitive(True)
+                GLib.idle_add(_fail)
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def quit_completely(self):
         self.keep_in_tray = False

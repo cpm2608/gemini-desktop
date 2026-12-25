@@ -11,6 +11,7 @@ Cliente nativo ligero para Google Gemini en Linux, construido con **Python 3**, 
 - **Arrastrar y soltar + pegado de imágenes**: soporte para arrastrar archivos y pegar imágenes desde el portapapeles directamente en el chat.
 - **Persistencia y respaldo de sesión**: guarda los datos en `~/.local/share/gemini-native/`.
 - **Opciones de energía y arranque**: toggles para bandeja del sistema, hibernación/liberación de memoria y arranque automático.
+- **Actualizaciones desde GitHub**: opción de comprobación automática al iniciar, botón **Buscar actualizaciones** y descarga/instalación automática del paquete `.deb` o `.rpm` según la distribución.
 - **Compatibilidad Wayland / X11**: manejo de `XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID` al restaurar ventanas.
 
 ## Instalación
@@ -20,13 +21,13 @@ Descarga el paquete correspondiente desde la sección de [Releases](https://gith
 ### Debian / Ubuntu (`.deb`)
 
 ```bash
-sudo apt install ./gemini-desktop_5.6.8_all.deb
+sudo apt install ./gemini-desktop_5.7.0_all.deb
 ```
 
 ### Fedora (`.rpm`)
 
 ```bash
-sudo dnf install ./gemini-desktop-5.6.8-1.noarch.rpm
+sudo dnf install ./gemini-desktop-5.7.0-1.noarch.rpm
 ```
 
 ### Dependencias
