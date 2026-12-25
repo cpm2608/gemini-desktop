@@ -13,38 +13,60 @@ Cliente nativo ligero para Google Gemini en Linux, construido con **Python 3**, 
 - **Opciones de energía y arranque**: toggles para bandeja del sistema, hibernación/liberación de memoria y arranque automático.
 - **Compatibilidad Wayland / X11**: manejo de `XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID` al restaurar ventanas.
 
-## Instalación (Debian / Ubuntu)
+## Instalación
 
-Descarga el paquete `gemini-desktop_5.6.8_all.deb` desde la sección de [Releases](https://github.com/cpm2608/gemini-desktop/releases) e instálalo con:
+Descarga el paquete correspondiente desde la sección de [Releases](https://github.com/cpm2608/gemini-desktop/releases):
+
+### Debian / Ubuntu (`.deb`)
 
 ```bash
 sudo apt install ./gemini-desktop_5.6.8_all.deb
 ```
 
-### Dependencias
-
-- `python3`
-- `python3-gi`
-- `gir1.2-gtk-4.0`
-- `gir1.2-webkit-6.0`
-- `bluez`
-- `xdg-desktop-portal-gtk`
-
-## Construir el paquete `.deb` desde el código fuente
+### Fedora (`.rpm`)
 
 ```bash
-./build-deb.sh
+sudo dnf install ./gemini-desktop-5.6.8-1.noarch.rpm
 ```
 
-El archivo generado quedará en `dist/gemini-desktop_<versión>_all.deb`.
+### Dependencias
+
+- **Debian / Ubuntu**: `python3`, `python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-webkit-6.0`, `bluez`, `xdg-desktop-portal-gtk`
+- **Fedora**: `python3`, `python3-gobject`, `gtk4`, `webkitgtk6.0`, `bluez`, `xdg-desktop-portal-gtk`
+
+## Construir los paquetes desde el código fuente
+
+```bash
+# Paquete Debian / Ubuntu
+./build-deb.sh
+
+# Paquete Fedora (requiere rpmbuild: 'rpm' en Debian/Ubuntu o 'rpm-build' en Fedora)
+./build-rpm.sh
+```
+
+Los archivos generados quedarán en la carpeta `dist/`.
+
+## Releases automáticos
+
+Cada actualización en la rama `main` (o un tag `v*`) ejecuta el flujo de GitHub Actions [`.github/workflows/release.yml`](.github/workflows/release.yml), que:
+
+1. Lee la versión desde `DEBIAN/control` (o del tag `v*`).
+2. Construye el paquete `.deb` (Debian/Ubuntu) y el paquete `.rpm` (Fedora).
+3. Crea o actualiza el Release en GitHub con ambos binarios adjuntos y notas generadas automáticamente.
+
+> Para publicar una nueva versión, actualiza el campo `Version:` en `DEBIAN/control` y haz `push` a `main` (o crea un tag `vX.Y.Z`).
 
 ## Estructura del proyecto
 
 ```text
 .
+├── .github/workflows/
+│   └── release.yml
 ├── DEBIAN/
 │   ├── control
 │   └── postinst
+├── packaging/
+│   └── gemini-desktop.spec
 ├── usr/
 │   ├── bin/gemini-desktop
 │   └── share/
@@ -52,5 +74,6 @@ El archivo generado quedará en `dist/gemini-desktop_<versión>_all.deb`.
 │       └── icons/hicolor/
 │           ├── 512x512/apps/gemini-desktop.png
 │           └── scalable/apps/gemini-desktop.svg
-└── build-deb.sh
+├── build-deb.sh
+└── build-rpm.sh
 ```
