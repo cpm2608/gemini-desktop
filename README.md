@@ -21,13 +21,13 @@ Descarga el paquete correspondiente desde la sección de [Releases](https://gith
 ### Debian / Ubuntu (`.deb`)
 
 ```bash
-sudo apt install ./gemini-desktop_5.7.0_all.deb
+sudo apt install ./gemini-desktop_5.7.1_all.deb
 ```
 
 ### Fedora (`.rpm`)
 
 ```bash
-sudo dnf install ./gemini-desktop-5.7.0-1.noarch.rpm
+sudo dnf install ./gemini-desktop-5.7.1-1.noarch.rpm
 ```
 
 ### Dependencias
@@ -71,7 +71,7 @@ Cada actualización en la rama `main` (o un tag `v*`) ejecuta el flujo de GitHub
 ├── usr/
 │   ├── bin/gemini-desktop
 │   └── share/
-│       ├── applications/gemini-desktop.desktop
+│       ├── applications/com.local.GeminiDesktop.desktop
 │       └── icons/hicolor/
 │           ├── 512x512/apps/gemini-desktop.png
 │           └── scalable/apps/gemini-desktop.svg

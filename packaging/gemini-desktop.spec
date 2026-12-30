@@ -29,9 +29,11 @@ chmod 755 %{buildroot}/usr/bin/gemini-desktop
 systemctl enable --now bluetooth >/dev/null 2>&1 || true
 gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
 update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+command -v kbuildsycoca5 >/dev/null 2>&1 && kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
 
 %files
 %attr(0755, root, root) /usr/bin/gemini-desktop
-/usr/share/applications/gemini-desktop.desktop
+/usr/share/applications/com.local.GeminiDesktop.desktop
 /usr/share/icons/hicolor/512x512/apps/gemini-desktop.png
 /usr/share/icons/hicolor/scalable/apps/gemini-desktop.svg

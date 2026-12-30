@@ -17,7 +17,7 @@ DATA_DIR = os.path.expanduser("~/.local/share/gemini-native/data")
 BACKUP_DIR = os.path.expanduser("~/.local/share/gemini-native/session_backup")
 CACHE_DIR = os.path.expanduser("~/.local/share/gemini-native/cache")
 GEMINI_URL = "https://gemini.google.com/app"
-APP_VERSION = "5.7.0"
+APP_VERSION = "5.7.1"
 GITHUB_REPO = "cpm2608/gemini-desktop"
 RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -58,7 +58,7 @@ def register_system_shortcuts():
     kw = shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5")
     if kw:
         try:
-            subprocess.run([kw, "--file", "kglobalshortcutsrc", "--group", "services", "--group", "gemini-desktop.desktop", "--key", "_launch", "Meta+C\tAssistant,none,Abrir Gemini"], stderr=subprocess.DEVNULL)
+            subprocess.run([kw, "--file", "kglobalshortcutsrc", "--group", "services", "--group", "com.local.GeminiDesktop.desktop", "--key", "_launch", "Meta+C\tAssistant,none,Abrir Gemini"], stderr=subprocess.DEVNULL)
         except Exception:
             pass
 
@@ -342,6 +342,7 @@ class GeminiApp(Gtk.Application):
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
+        Gtk.Window.set_default_icon_name("gemini-desktop")
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.quit_completely)
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.quit_completely)
         register_system_shortcuts()
@@ -502,6 +503,7 @@ class GeminiApp(Gtk.Application):
         win_num = len(self.windows) + 1
         win = Gtk.ApplicationWindow(application=self)
         win.set_title("Gemini" if win_num == 1 else f"Gemini ({win_num})")
+        win.set_icon_name("gemini-desktop")
         win.set_default_size(1180, 840)
 
         header = Gtk.HeaderBar()
